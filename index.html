@@ -21,7 +21,7 @@
 <link rel="stylesheet" href="assets/site.css" />
 <style>
   html, body { height: 100%; }
-  body { overflow: hidden; }
+  body { overflow: hidden; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
 
   /* ---------- Globe stage ---------- */
   #wrap {
@@ -30,11 +30,11 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 0;
+    z-index: 50;             /* dots drift over the logo, wordmark and text */
     pointer-events: none;    /* decorative layer must never swallow clicks */
   }
 
-  #stage { position: relative; }           /* square canvas + labels live here */
+  #stage { position: absolute; inset: 0; } /* full-viewport canvas + labels live here */
   #stage canvas { display: block; }
 
   .sat {
@@ -114,13 +114,25 @@ const globeSize = () => Math.round(Math.min(innerWidth, innerHeight) * 0.711);
 let size = globeSize();
 const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-renderer.setSize(size, size);
 renderer.setClearColor(0x000000, 0);
 stage.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
 camera.position.z = 3.8;
+// The canvas covers the whole viewport so dots can float anywhere on the page; the
+// field of view widens to match, which keeps the globe at exactly `size` pixels across.
+let viewW = innerWidth, viewH = innerHeight;
+function fitViewport() {
+  viewW = innerWidth; viewH = innerHeight;
+  size = globeSize();
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(viewW, viewH);
+  camera.aspect = viewW / viewH;
+  camera.fov = 2 * Math.atan(Math.tan(25 * DEG) * viewH / size) / DEG;
+  camera.updateProjectionMatrix();
+}
+fitViewport();
 
 const RADIUS = 1.5;
 const globe = new THREE.Group();
@@ -130,33 +142,235 @@ scene.add(globe);
 const uScale = { value: (size * renderer.getPixelRatio()) / 840 };
 // dot color, switched with the page theme
 const uColor = { value: new THREE.Color(0xffffff) };
+// surface swell: seconds elapsed, and strength (0 = the rigid sphere)
+const uTime = { value: 0 };
+const uRingAmp = { value: 0 };                  // wave strength the ring lines follow
+// interaction state fed to the dot shader (all zero = the rigid sphere)
+const U = {
+  uIdle:      { value: 0 },                    // resting swell strength
+  uCharge:    { value: 0 },                    // 0..1 while a press is held
+  uResid:     { value: 0 },                    // charge left over from an earlier press
+  uPressAge:  { value: 0 },                    // seconds since the press began
+  uLift:      { value: 0 },                    // sprung radial lift; rings past zero on release
+  uLag:       { value: new THREE.Vector3() },  // spin trail: local axis, length = lag in radians
+  uCursorAmp: { value: 0 },
+  uBurstAmp:  { value: 0 },
+  uBurstAge:  { value: 0 },
+  uPress:     { value: new THREE.Vector3(0, 0, 1) },   // all directions are in globe-local space
+  uCursor:    { value: new THREE.Vector3(0, 0, 1) },
+  uBurst:     { value: new THREE.Vector3(0, 0, 1) },
+  uSats:      { value: Array.from({ length: 6 }, () => new THREE.Vector3(0, 1, 0)) },
+  uSatCount:  { value: 0 },
+};
 const dotMaterials = [];
 
+// flow-field tuning (GLSL float literals; lengths in world units, globe R = 1.5)
+const FLOW = {
+  f1: '1.45', f2: '4.20', fe: '1.05',   // noise frequencies on the unit sphere
+  swell: '0.008',                        // broad swell, shared with the rings
+  ripple: '0.024',                       // finer travelling ripple, dots only
+  bob: '0.014',                          // private float
+  spray: '0.125',                        // ceiling for dots that lift off the surface
+  sprayCut: '0.45',                      // share of dots that never lift
+  drift: '0.012',                        // along-surface current
+};
+
+// ------------------------------------------- flow field shared by dots + rings
+// 3D simplex noise with analytic gradient (Ashima / McEwan, MIT), sampled on the
+// sphere and drifting through time: an irregular swell that never visibly repeats.
+const FLOW_GLSL = `
+  vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+  vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+  vec4 permute(vec4 x) { return mod289(((x * 34.0) + 10.0) * x); }
+  float snoise(vec3 v, out vec3 gradient) {
+    const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+    const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+    vec3 i  = floor(v + dot(v, C.yyy));
+    vec3 x0 = v - i + dot(i, C.xxx);
+    vec3 g = step(x0.yzx, x0.xyz);
+    vec3 l = 1.0 - g;
+    vec3 i1 = min(g.xyz, l.zxy);
+    vec3 i2 = max(g.xyz, l.zxy);
+    vec3 x1 = x0 - i1 + C.xxx;
+    vec3 x2 = x0 - i2 + C.yyy;
+    vec3 x3 = x0 - D.yyy;
+    i = mod289(i);
+    vec4 p = permute(permute(permute(
+               i.z + vec4(0.0, i1.z, i2.z, 1.0))
+             + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+             + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+    vec3 ns = 0.142857142857 * D.wyz - D.xzx;
+    vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+    vec4 x_ = floor(j * ns.z);
+    vec4 y_ = floor(j - 7.0 * x_);
+    vec4 x = x_ * ns.x + ns.yyyy;
+    vec4 y = y_ * ns.x + ns.yyyy;
+    vec4 h = 1.0 - abs(x) - abs(y);
+    vec4 b0 = vec4(x.xy, y.xy);
+    vec4 b1 = vec4(x.zw, y.zw);
+    vec4 s0 = floor(b0) * 2.0 + 1.0;
+    vec4 s1 = floor(b1) * 2.0 + 1.0;
+    vec4 sh = -step(h, vec4(0.0));
+    vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+    vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+    vec3 p0 = vec3(a0.xy, h.x);
+    vec3 p1 = vec3(a0.zw, h.y);
+    vec3 p2 = vec3(a1.xy, h.z);
+    vec3 p3 = vec3(a1.zw, h.w);
+    vec4 norm = 1.79284291400159 - 0.85373472095314 *
+                vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3));
+    p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+    vec4 m = max(0.5 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+    vec4 m2 = m * m;
+    vec4 m4 = m2 * m2;
+    vec4 pdotx = vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3));
+    vec4 temp = m2 * m * pdotx;
+    gradient = -8.0 * (temp.x * x0 + temp.y * x1 + temp.z * x2 + temp.w * x3);
+    gradient += m4.x * p0 + m4.y * p1 + m4.z * p2 + m4.w * p3;
+    gradient *= 105.0;
+    return 105.0 * dot(m4, pdotx);
+  }
+  // n: unit direction on the globe. Both fields are about -1..1 and return their
+  // gradient, used for the along-surface current the dots slide on.
+  float swellField(vec3 n, float t, out vec3 g) {
+    return snoise(n * ${FLOW.f1} + vec3(0.0, t * 0.070, t * 0.045), g);
+  }`;
+// finer ripple: warped by the swell's gradient, and sliding the other way (dots only)
+const RIPPLE_GLSL = `
+  float rippleField(vec3 n, float t, vec3 warp, out vec3 g) {
+    return snoise(n * ${FLOW.f2} + warp * 0.22 + vec3(31.4 - t * 0.130, 7.7, t * 0.082), g);
+  }`;
+
 // ------------------------------------------------- dot shader (depth fade)
-function dotMaterial(near, far, sizeNear, sizeFar) {
+// loose: how freely this layer floats (the continents use less, so coastlines hold)
+function dotMaterial(near, far, sizeNear, sizeFar, loose = 1) {
+  const L = loose.toFixed(2);
   const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
-    uniforms: { uScale, uColor },
+    uniforms: { uScale, uColor, uTime, ...U },
     vertexShader: `
-      uniform float uScale;
+      uniform float uScale, uTime, uIdle, uCharge, uResid, uPressAge, uLift;
+      uniform float uCursorAmp, uBurstAmp, uBurstAge, uSatCount;
+      uniform vec3 uPress, uCursor, uBurst, uLag;
+      uniform vec3 uSats[6];
       varying float vFocusDist;
+      varying float vGain;
+      ${FLOW_GLSL}
+      ${RIPPLE_GLSL}
+      float arc(vec3 a, vec3 b) { return acos(clamp(dot(a, b), -1.0, 1.0)); }   // angle across the surface
       void main() {
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vec3 n = normalize(position);
+        // three private random numbers per dot
+        vec3 h = fract(sin(vec3(dot(n, vec3(12.9898, 78.233, 37.719)),
+                                dot(n, vec3(39.3468, 11.135, 83.155)),
+                                dot(n, vec3(73.1560, 52.235,  9.151)))) * 43758.5453);
+        // where the dot sits for the viewer: rim = 1 on the silhouette, 0 face-on
+        vec4 mv0 = modelViewMatrix * vec4(position, 1.0);
+        float facing = dot(normalize(normalMatrix * n), normalize(-mv0.xyz));
+        float rim = 1.0 - abs(facing);
+
+        // press: the swell spreads outward from the touched point as a front.
+        // amp is this dot's wave strength: the resting level, rising to 2.5 under a held press
+        float dp = arc(n, uPress);
+        float front = uPressAge * 1.8;
+        float reach = 1.0 - smoothstep(front - 0.6, front, dp);
+        float chg = uCharge * reach;
+        float amp = mix(uIdle, 2.5, clamp(uResid + chg, 0.0, 1.0));
+        float k = min(amp, 1.5);                          // gains stop growing past 1.5
+        float free = ${L} * mix(0.6, 1.0, smoothstep(-0.4, 0.6, facing));  // far side stays quieter
+
+        vec3 ga, gb;
+        float a = swellField(n, uTime, ga);
+        float b = rippleField(n, uTime, ga, gb);
+        // current along the surface (n x gradient), as if suspended in a slow fluid
+        vec3 drift = cross(n, ga + 0.55 * gb);
+        // slow weather map: calm seas in places, loose and turbulent in others
+        vec3 gu;
+        float energy = smoothstep(-0.35, 0.55,
+          snoise(n * ${FLOW.fe} + vec3(11.0, uTime * 0.034, 3.0 - uTime * 0.024), gu));
+        // private float: two incommensurate slow oscillations, never in step
+        float bob = 0.6 * sin(uTime * (0.46 + 0.50 * h.x) + 6.2832 * h.y)
+                  + 0.4 * sin(uTime * (0.29 + 0.38 * h.z) + 6.2832 * h.x);
+        // every dot rides the shared ripple, but each with its own buoyancy, so the
+        // shell has thickness in the turbulent regions instead of moving as a sheet
+        float buoy = mix(1.0, 0.4 + 1.7 * h.y * h.y, energy);
+        float radial = ${FLOW.swell} * a
+                     + free * (${FLOW.ripple} * b * buoy + ${FLOW.bob} * bob * (0.35 + 0.65 * energy));
+        // lift: where the weather is energetic the lighter dots rise off the surface,
+        // mostly along the silhouette. 0 = on the surface, 1 = at the ceiling. A low
+        // haze with few high fliers; they shrink and fade out before the ceiling.
+        float light = smoothstep(${FLOW.sprayCut}, 1.0, h.z);
+        light *= light * light;
+        float lift = clamp(2.4 * light * energy * energy * (0.55 + 0.45 * bob) * (0.75 + 0.25 * b)
+                           * (0.25 + 0.75 * rim * rim), 0.0, 1.0);
+        float slide = ${FLOW.drift} * free * (1.0 + 2.0 * lift);
+        vec3 p = position + amp * (n * radial + drift * slide) + k * ${L} * ${FLOW.spray} * lift * n;
+        // the ripple shows as soft bands: crests a little larger and brighter
+        float crest = smoothstep(0.05, 0.60, b) - 0.4 * smoothstep(0.05, 0.60, -b);
+
+        // ---- interaction, added on top of the resting flow ----
+        // concentric ripples ride the press front; uLift is sprung, so a release rings past zero;
+        // and under charge the lighter dots are thrown clear of the surface
+        float rip = sin(dp * 10.0 - uTime * 5.0) * chg * (1.0 - 0.19 * dp);
+        float fling = chg * ${L} * 0.30 * h.y * h.y * h.y * (0.6 + 0.4 * bob);
+        float push = 0.04 * rip + 0.06 * uLift * reach + fling;
+        float glow = 0.8 * max(rip, 0.0);
+
+        // cursor wake: dots near the pointer lift a little
+        float dc = arc(n, uCursor);
+        float wake = uCursorAmp * exp(-dc * dc / 0.05);
+        push += 0.045 * wake * (0.75 + 0.25 * sin(dc * 26.0 - uTime * 4.0));
+        glow += 0.8 * wake;
+
+        // burst: one ring released from a long hold, travelling to the far side
+        float cb = uBurstAge * 2.2;
+        float db = (arc(n, uBurst) - cb) / 0.2;
+        float ring = exp(-db * db) * uBurstAmp * (1.0 - smoothstep(2.3, 3.3, cb));
+        push += 0.12 * ring;
+        glow += 1.5 * ring;
+
+        // each satellite drops a small ripple on the surface beneath it
+        for (int i = 0; i < 6; i++) {
+          if (float(i) >= uSatCount) break;
+          float ds = arc(n, uSats[i]);
+          float foot = exp(-ds * ds / 0.045) * step(0.001, uIdle);
+          float sr = sin(ds * 24.0 - uTime * 6.0);
+          push += 0.016 * foot * sr;
+          glow += 0.4 * foot * max(sr, 0.0);
+        }
+        p += n * push;
+        glow = min(glow, 2.5);
+
+        // spin trail: when the globe is flung, dots lag behind it by differing amounts
+        float lag = length(uLag);
+        if (lag > 0.00001) {
+          vec3 ax = uLag / lag;
+          float la = -lag * (0.3 + 1.4 * h.x), lc = cos(la);
+          p = p * lc + cross(ax, p) * sin(la) + ax * dot(ax, p) * (1.0 - lc);
+        }
+
+        vGain = clamp(1.0 + k * 0.24 * crest, 0.0, 1.3) * (1.0 - min(k, 1.0) * smoothstep(0.45, 1.0, lift))
+              * (1.0 + 0.35 * glow);
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
         vFocusDist = max(0.0, -mv.z - 2.3);
         float t = smoothstep(0.0, 3.0, vFocusDist);
-        gl_PointSize = mix(${sizeNear.toFixed(2)}, ${sizeFar.toFixed(2)}, t) * uScale;
+        // grain: mostly fine dots, a few clearly larger; lifted dots shrink away
+        float grain = (0.72 + 0.46 * h.x + 0.60 * smoothstep(0.93, 1.0, h.x)) - 1.0;
+        float sizeGain = max(1.0 + k * (${L} * grain + 0.26 * crest - 0.55 * lift), 0.35) * (1.0 + 0.3 * glow);
+        gl_PointSize = mix(${sizeNear.toFixed(2)}, ${sizeFar.toFixed(2)}, t) * uScale * sizeGain;
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: `
       uniform vec3 uColor;
       varying float vFocusDist;
+      varying float vGain;
       void main() {
         float oof = smoothstep(0.0, 3.0, vFocusDist);
         float d = length(gl_PointCoord - 0.5);
         float a = 1.0 - smoothstep(mix(0.0, 0.28, oof), 0.5, d);
-        float o = mix(${near.toFixed(2)}, ${far.toFixed(2)}, oof);
+        float o = mix(${near.toFixed(2)}, ${far.toFixed(2)}, oof) * vGain;
         if (a * o < 0.01) discard;
         gl_FragColor = vec4(uColor, a * o);
       }`,
@@ -180,9 +394,27 @@ baseGeometry.setAttribute('position', new THREE.Float32BufferAttribute(positions
 globe.add(new THREE.Points(baseGeometry, dotMaterial(0.88, 0.18, 2.8, 1.1)));
 
 // ------------------------------------- lat/long wireframe rings (very faint)
+// The rings ride the same broad swell as the dots (radial part only, never the fine
+// ripple), so the graticule breathes with the surface and stays smooth.
+// (the stock line material is kept and only its vertex stage is extended)
 const ringMat = new THREE.LineBasicMaterial({
   color: 0xffffff, transparent: true, opacity: 0.07, blending: THREE.AdditiveBlending,
 });
+ringMat.onBeforeCompile = shader => {
+  shader.uniforms.uTime = uTime;
+  shader.uniforms.uAmp = uRingAmp;
+  const stock = shader.vertexShader;
+  shader.vertexShader = stock
+    .replace('#include <common>', `#include <common>
+      uniform float uTime, uAmp;
+      ${FLOW_GLSL}`)
+    .replace('#include <begin_vertex>', `#include <begin_vertex>
+      vec3 ringGrad;
+      vec3 ringDir = normalize(position);
+      transformed += uAmp * ${FLOW.swell} * swellField(ringDir, uTime, ringGrad) * ringDir;`);
+  if (!shader.vertexShader.includes('swellField(ringDir'))
+    console.warn('globe: ring shader hook not applied, rings stay rigid');
+};
 function circleGeo(r, segments = 128) {
   const pts = [];
   for (let i = 0; i <= segments; i++) {
@@ -191,16 +423,22 @@ function circleGeo(r, segments = 128) {
   }
   return new THREE.BufferGeometry().setFromPoints(pts);
 }
+// ring placement is baked into the geometry, so a vertex position is also its
+// direction on the globe and the shader samples the swell where the dots do
+function addRing(r, place) {
+  const o = new THREE.Object3D();
+  place(o);
+  o.updateMatrix();
+  globe.add(new THREE.Line(circleGeo(r).applyMatrix4(o.matrix), ringMat));
+}
 for (const lat of [-60, -30, 0, 30, 60]) {
-  const ring = new THREE.Line(circleGeo(RADIUS * Math.cos(lat * DEG)), ringMat);
-  ring.position.y = RADIUS * Math.sin(lat * DEG);
-  globe.add(ring);
+  addRing(RADIUS * Math.cos(lat * DEG), o => { o.position.y = RADIUS * Math.sin(lat * DEG); });
 }
 for (let k = 0; k < 12; k++) {
-  const ring = new THREE.Line(circleGeo(RADIUS), ringMat);
-  ring.rotation.z = Math.PI / 2;              // stand the circle up through the poles
-  ring.rotation.y = k * (Math.PI / 12);
-  globe.add(ring);
+  addRing(RADIUS, o => {
+    o.rotation.z = Math.PI / 2;              // stand the circle up through the poles
+    o.rotation.y = k * (Math.PI / 12);
+  });
 }
 
 // ----------------------------- continents: sampled outlines on the sphere
@@ -278,17 +516,82 @@ fetch('assets/land-110m.json')             // merged landmasses (no country bord
     }
     const g2 = new THREE.BufferGeometry();
     g2.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-    globe.add(new THREE.Points(g2, dotMaterial(0.6, 0.15, 2.5, 1.0)));
+    globe.add(new THREE.Points(g2, dotMaterial(0.6, 0.15, 2.5, 1.0, 0.3)));
     if (reduceMotion) renderFrame(false);  // static frame drew before this layer arrived
   })
   .catch(err => console.warn('continent layer failed to load:', err));
 
 // ----------------------------------------------- orbiting satellite labels
-const satellites = [
-  { r: 2.06, inc: 28.5 * DEG, node:   0 * DEG, speed: 0.0022, phase: 0,   tag: ['SAT-001', 'INC 28.5°', '7.91 KM/S'] },
-  { r: 2.22, inc: 51.6 * DEG, node:  72 * DEG, speed: 0.0017, phase: 2.1, tag: ['SAT-047', 'INC 51.6°', 'ALT 408KM'] },
-  { r: 1.9,  inc: 97.4 * DEG, node: 144 * DEG, speed: 0.0032, phase: 4.5, tag: ['POLAR-3', 'SSO 97.4°', 'T 98.7MIN'] },
+// A fresh constellation on every load: 2-6 satellites, each named from a themed prefix plus a
+// random number, with readouts that agree with the orbit actually drawn.
+const rand = (a, b) => a + Math.random() * (b - a);
+const randInt = (a, b) => Math.floor(rand(a, b + 1));
+const pick = list => list[Math.floor(Math.random() * list.length)];
+const pad = (n, w) => String(n).padStart(w, '0');
+// orbit classes: inclination range (deg), altitude range (km), drawn radius range
+const ORBITS = {
+  leo:   { inc: [5, 85],      alt: [320, 1200],     r: [1.86, 2.08] },
+  polar: { inc: [96.5, 99],   alt: [500, 900],      r: [1.86, 2.04] },
+  meo:   { inc: [35, 70],     alt: [19000, 23500],  r: [2.16, 2.26] },
+  geo:   { inc: [0, 2.5],     alt: [35786, 35786],  r: [2.3, 2.4] },
+};
+const anyOrbit = () => pick(['leo', 'leo', 'leo', 'meo', 'geo']);
+// the only names in use (all 3-6 characters)
+const PLAIN_NAMES = ['RADIAL', 'VECTOR', 'DELTA', 'GRID', 'AXIS', 'ARC', 'RHO', 'PHI', 'THETA', 'ORBIT', 'NODE',
+  'DRIFT', 'PHASE', 'ECHO', 'TRACK', 'SCAN', 'LINK', 'PULSE', 'BEAM'];
+const SAT_KINDS = [
+  { p: 'SAT',   orbit: anyOrbit, id: () => pad(randInt(1, 999), 3) },
+  ...PLAIN_NAMES.map(p => ({ p, orbit: anyOrbit, id: () => String(randInt(1, 99)) })),
+  { p: 'POLAR', orbit: () => 'polar', id: () => String(randInt(1, 99)), tag: 'SSO' },
+  { p: 'POLE',  orbit: () => 'polar', id: () => String(randInt(1, 99)) },
+  { p: 'LAT',   orbit: () => 'leo', fromInc: inc => Math.round(inc) + pick(['N', 'S']), tag: 'LAT' },
+  { p: 'LONG',  orbit: () => 'leo', lon: true },
 ];
+function makeSatellites() {
+  // 2-6 on desktop, 1-4 on phones, leaning strongly towards the low end of the range
+  const [lo, hi] = innerWidth < 480 ? [1, 4] : [2, 6];
+  const count = lo + Math.floor((hi - lo + 1) * Math.pow(Math.random(), 3));
+  let flat = false;                                                  // at most one equatorial orbit, so paths never run parallel
+  const sats = [], used = new Set();
+  for (let i = 0; i < count; i++) {
+    const kind = pick(SAT_KINDS);
+    let orbit = kind.orbit();
+    if (orbit === 'geo' && flat) orbit = 'leo';
+    const o = ORBITS[orbit];
+    const inc = rand(o.inc[0], o.inc[1]), alt = Math.round(rand(o.alt[0], o.alt[1]));
+    // every orbit plane faces its own way, and half the ordinary orbits run backwards
+    // (an inclination past 90 degrees), so no two satellites share a heading
+    const drawn = (orbit === 'leo' || orbit === 'meo') && Math.random() < 0.5 ? 180 - inc : inc;
+    let node = rand(0, 360);
+    let name, line2 = `${kind.tag || 'INC'} ${drawn.toFixed(1)}°`;
+    if (kind.lon) {
+      const lon = randInt(1, 179), hemi = pick(['E', 'W']);
+      name = `LONG-${pad(lon, 3)}${hemi}`;
+      line2 = `LON ${lon}.0°${hemi}`;
+      node = hemi === 'E' ? lon : 360 - lon;
+    } else if (kind.fromInc) {
+      name = `${kind.p}-${kind.fromInc(inc)}`;
+      if (kind.tag === 'LAT') line2 = `LAT ${inc.toFixed(1)}°${name.slice(-1)}`;
+    } else name = `${kind.p}-${kind.id()}`;
+    if (used.has(name)) { i--; continue; }                           // prefixes may repeat, full names may not
+    // no two orbit planes within 20 degrees of each other (the same path run backwards counts as the same plane)
+    const si = Math.sin(drawn * DEG), normal = [si * Math.sin(node * DEG), Math.cos(drawn * DEG), si * Math.cos(node * DEG)];
+    if (sats.some(s => Math.abs(s.n[0] * normal[0] + s.n[1] * normal[1] + s.n[2] * normal[2]) > Math.cos(20 * DEG))) { i--; continue; }
+    used.add(name);
+    if (orbit === 'geo') flat = true;
+    // speed and period follow from the altitude (circular orbit around Earth)
+    const rKm = 6371 + alt, v = Math.sqrt(398600 / rKm), period = 2 * Math.PI * Math.sqrt(rKm ** 3 / 398600) / 60;
+    const line3 = pick([`${v.toFixed(2)} KM/S`, `ALT ${alt}KM`, `T ${period.toFixed(1)}MIN`]);
+    const r = rand(o.r[0], o.r[1]);
+    sats.push({
+      r, inc: drawn * DEG, node: node * DEG, n: normal,
+      speed: rand(0.0026, 0.0034) * Math.pow(1.9 / r, 2.2),        // higher orbits drift more slowly
+      phase: rand(0, Math.PI * 2), tag: [name, line2, line3],
+    });
+  }
+  return sats;
+}
+const satellites = makeSatellites();
 const RETICLE = `<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1">
   <circle cx="11" cy="11" r="5"/>
   <line x1="11" y1="0" x2="11" y2="4"/><line x1="11" y1="18" x2="11" y2="22"/>
@@ -303,10 +606,11 @@ const labelEls = satellites.map(sat => {
   return el;
 });
 const phases = satellites.map(s => s.phase);
+U.uSatCount.value = satellites.length;
 const euler = new THREE.Euler(), p3 = new THREE.Vector3(), projected = new THREE.Vector3();
 function orbitalToVec3(sat, phase, out) {
   out.set(sat.r * Math.cos(phase), 0, -sat.r * Math.sin(phase));
-  euler.set(sat.inc, sat.node, 0);
+  euler.set(sat.inc, sat.node, 0, 'YXZ');   // tilt by the inclination first, then turn the plane about the vertical axis by its node
   out.applyEuler(euler);
   return out;
 }
@@ -362,14 +666,224 @@ const rmQuery = matchMedia('(prefers-reduced-motion: reduce)');
 let reduceMotion = rmQuery.matches;
 let loopRunning = false;
 
+// ------------------------------------------------------------ interaction
+// Press and hold: a swell spreads from the touched point and builds to full strength;
+// release lets it ring down, and a long hold sends one ring around the globe.
+// Drag or scroll spins the globe, with the dots trailing behind. The pointer leaves a small wake.
+const IDLE = 1.0;                                    // resting wave strength, so the globe is never dead still
+const HOLD_RISE = 2.2, HOLD_FALL = 1.4;              // seconds for a full rise / fall
+const BURST_AT = 0.6;                                // charge needed for a release to fire a ring
+const toLocal = new THREE.Quaternion();          // world -> globe-local, refreshed each frame and on input
+const pointerRay = new THREE.Raycaster();
+const globeSphere = new THREE.Sphere(new THREE.Vector3(), RADIUS);
+const ndc = new THREE.Vector2(), hit = new THREE.Vector3(), cursorGoal = new THREE.Vector3(0, 0, 1);
+
+// where a screen point meets the globe, as a unit direction in globe-local space;
+// off the globe it resolves to the nearest point on the rim. Returns whether it was a true hit.
+function surfaceDir(clientX, clientY, out) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  pointerRay.setFromCamera(ndc, camera);
+  const onGlobe = pointerRay.ray.intersectSphere(globeSphere, hit) !== null;
+  if (!onGlobe) pointerRay.ray.closestPointToPoint(globeSphere.center, hit);
+  out.copy(hit).applyQuaternion(toLocal.copy(globe.quaternion).invert()).normalize();
+  return onGlobe;
+}
+
+// The globe always turns at a gentle rate. Swiping (a drag, or the scroll wheel) never makes it
+// race: a swipe steers which way the globe turns, with at most a small speed-up, and a drag
+// never charges the wave however hard it is. Scrolling speeds the globe up at a capped
+// acceleration; once the spin nears top speed, the globe behaves as if it were being held
+// down, charging the wave as a still press-and-hold does.
+const SPIN_BASE = 0.108;                             // rad/s, the default rate (0.0018 per frame at 60fps)
+const SPIN_MAX = SPIN_BASE * 1.5;                    // the fastest a swipe can push it
+const STEER = 2.0;                                   // how much swipe it takes to fully re-aim the spin
+const TURN_TIME = 0.55;                              // seconds the spin axis takes to ease round to a new heading
+const WHEEL_FULL = 2.6;                              // scroll rate (rad/s of would-be spin) that asks for top speed
+const SPIN_ACCEL = (SPIN_MAX - SPIN_BASE) / 1.2;     // rad/s^2: the spin never gains or sheds speed faster than this
+const REST_AFTER = 10, REST_FADE = 6, WAKE_FADE = 1.5;   // seconds untouched before the wave fades out; fade and return times
+let lastTouch = performance.now(), awake = 1;         // awake: 1 = resting wave present, 0 = faded to the still globe
+const touched = () => { lastTouch = performance.now(); };
+const omega = new THREE.Vector3(0, SPIN_BASE, 0);    // angular velocity, world space
+const spinAxis = new THREE.Vector3(0, 1, 0);
+let heading = Math.PI / 2, headingGoal = heading, headingVel = 0;   // angle of the spin axis in the screen plane
+// critically damped ease towards a target (continuous velocity, no overshoot): returns [value, velocity]
+function smoothDamp(value, target, velocity, time, dt) {
+  const w = 2 / time, x = w * dt, decay = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+  const offset = value - target, temp = (velocity + w * offset) * dt;
+  return [target + (offset + temp) * decay, (velocity - w * temp) * decay];
+}
+const desire = new THREE.Vector2();                  // accumulated swipe: which way, and how keenly, the user wants it to turn
+let spinRate = SPIN_BASE, spinRateVel = 0;
+const effort = new THREE.Vector2();                  // recent swipe rate about screen x / y, for the dot trail
+const lagWorld = new THREE.Vector3();
+let pressed = false, moved = false, speeding = false, charging = false;
+let inputX = 0, inputY = 0;                          // where the latest press / swipe / scroll happened
+let level = 0;                                       // linear 0..1 charge
+let liftPos = 0, liftVel = 0;                        // spring behind uLift
+let pressStart = 0, burstStart = -1e3;
+let downX = 0, downY = 0, lastX = 0, lastY = 0, lastMoveT = 0;
+let hover = null;                                    // last mouse position, or null
+let activePointer = -1;                              // the one pointer that owns the current press
+let lastStep = performance.now();
+let frameDt = 1 / 60;                                // clamped seconds since the last frame
+const ease = x => x * x * (3 - 2 * x);
+
+function beginCharge(clientX, clientY) {
+  U.uResid.value = Math.min(1, U.uResid.value + U.uCharge.value);   // carry over what was left
+  level = 0;
+  surfaceDir(clientX, clientY, U.uPress.value);
+  pressStart = performance.now();
+  charging = true;
+}
+function endCharge() {
+  if (level >= BURST_AT) {                           // a long charge fires the ring
+    U.uBurst.value.copy(U.uPress.value);
+    U.uBurstAmp.value = ease(level);
+    burstStart = performance.now();
+  }
+  charging = false;
+}
+// ax, ay: how far the swipe would turn the globe about screen x / y, in radians
+function steer(ax, ay, dt) {
+  desire.set(desire.x + ax * STEER, desire.y + ay * STEER).clampLength(0, 1.5);
+  effort.set(effort.x * 0.6 + (ax / dt) * 0.4, effort.y * 0.6 + (ay / dt) * 0.4).clampLength(0, 8);
+  return Math.hypot(ax, ay) / dt;
+}
+let wheelRate = 0;                                   // smoothed scroll speed; only the wheel can "speed", a drag never charges
+
+addEventListener('pointerdown', e => {
+  if (reduceMotion || pressed || e.button !== 0 || e.target.closest('a, button')) return;
+  activePointer = e.pointerId;
+  pressed = true; moved = false; touched();
+  downX = lastX = inputX = e.clientX; downY = lastY = inputY = e.clientY; lastMoveT = performance.now();
+});
+addEventListener('pointermove', e => {
+  hover = e.pointerType === 'touch' ? null : { x: e.clientX, y: e.clientY };
+  if (!pressed || e.pointerId !== activePointer) return;   // a second finger never steers
+  // a press that wanders early on is a swipe, not a hold; a hold already under way tolerates drift
+  if (!moved && level < 0.3 && Math.hypot(e.clientX - downX, e.clientY - downY) > 8) moved = true;
+  inputX = e.clientX; inputY = e.clientY;
+  const now = performance.now(), k = 2.1 / size;
+  steer((e.clientY - lastY) * k, (e.clientX - lastX) * k, Math.max(0.008, (now - lastMoveT) / 1000));
+  lastX = e.clientX; lastY = e.clientY; lastMoveT = now;
+});
+function release(e) {
+  if (!pressed || (e && e.pointerId !== undefined && e.pointerId !== activePointer)) return;
+  pressed = false;
+}
+addEventListener('pointerup', release);
+addEventListener('pointercancel', release);
+addEventListener('blur', release);
+document.addEventListener('pointerleave', () => { hover = null; });
+let lastWheelT = 0;
+addEventListener('wheel', e => {
+  if (reduceMotion) return;
+  const now = performance.now();
+  touched();
+  inputX = hover ? hover.x : innerWidth / 2; inputY = hover ? hover.y : innerHeight / 2;
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;   // lines / pages -> pixels
+  const r = steer(-e.deltaY * unit * 0.003, -e.deltaX * unit * 0.003, Math.max(0.008, Math.min(0.1, (now - lastWheelT) / 1000)));
+  wheelRate = Math.min(8, wheelRate * 0.6 + r * 0.4);
+  lastWheelT = now;
+}, { passive: true });
+
+function stepInteraction() {
+  const now = performance.now(), dt = Math.min(0.05, (now - lastStep) / 1000);
+  lastStep = now;
+  frameDt = dt;
+
+  // what charges the wave: a still hold, or the spin nearing top speed (with some give
+  // before it lets go)
+  wheelRate *= Math.exp(-dt * 5);
+  const pace = (spinRate - SPIN_BASE) / (SPIN_MAX - SPIN_BASE);   // 0 at the default rate, 1 at top speed
+  if (pace > 0.9) speeding = true;
+  else if (pace < 0.75) speeding = false;
+  const want = (pressed && !moved) || speeding;
+  if (want && !charging) beginCharge(inputX, inputY);
+  else if (!want && charging) endCharge();
+
+  // charge and its leftovers
+  level = Math.min(1, Math.max(0, level + (charging ? dt / HOLD_RISE : -dt / HOLD_FALL)));
+  U.uCharge.value = ease(level);
+  U.uResid.value = Math.max(0, U.uResid.value - dt / HOLD_FALL);
+  U.uPressAge.value = (now - pressStart) / 1000;
+  // left completely alone, the resting wave ebbs away to the still globe; any touch brings it back
+  // touched means: pressed, scrolled, or the cursor resting over the globe itself
+  // (the page around it, and the satellites, do not count)
+  if (pressed || charging || (hover !== null && surfaceDir(hover.x, hover.y, cursorGoal))) touched();
+  const resting = (now - lastTouch) / 1000 > REST_AFTER;
+  awake = Math.min(1, Math.max(0, awake + (resting ? -dt / REST_FADE : dt / WAKE_FADE)));
+  U.uIdle.value = IDLE * ease(awake) * (0.88 + 0.12 * Math.sin(now / 1000 * 0.5));  // slow breath
+
+  // lift follows the charge on an underdamped spring, so letting go overshoots and rings
+  const goal = charging ? U.uCharge.value : 0, K = 110, C = 5.2;
+  for (let i = 0; i < 4; i++) {                      // substeps keep the spring stable
+    liftVel += (K * (goal - liftPos) - C * liftVel) * (dt / 4);
+    liftPos += liftVel * (dt / 4);
+  }
+  U.uLift.value = liftPos;
+
+  U.uBurstAge.value = (now - burstStart) / 1000;
+  if (U.uBurstAge.value > 2) U.uBurstAmp.value = 0;
+
+  // spin: always turning, about an axis lying in the screen plane. A swipe or scroll sets a
+  // heading and the axis eases round to it the short way: it starts gently, never stops or
+  // snaps (even for a full reversal), and settles without overshoot. Speed eases the same way.
+  const keen = desire.length();
+  if (keen > 0.08) headingGoal = Math.atan2(desire.y, desire.x);
+  const turnTo = heading + Math.atan2(Math.sin(headingGoal - heading), Math.cos(headingGoal - heading));
+  [heading, headingVel] = smoothDamp(heading, turnTo, headingVel, TURN_TIME, dt);
+  spinAxis.set(Math.cos(heading), Math.sin(heading), 0);
+  // a drag earns a marginal speed-up; only a fast scroll asks for top speed. Either way the
+  // acceleration is capped, so top speed takes sustained scrolling however hard the wheel is spun
+  const boost = Math.max(0.5 * Math.min(1, keen), Math.min(1, wheelRate / WHEEL_FULL));
+  const before = spinRate;
+  [spinRate, spinRateVel] = smoothDamp(spinRate, SPIN_BASE + (SPIN_MAX - SPIN_BASE) * boost, spinRateVel, 0.35, dt);
+  spinRate = before + THREE.MathUtils.clamp(spinRate - before, -SPIN_ACCEL * dt, SPIN_ACCEL * dt);
+  spinRateVel = THREE.MathUtils.clamp(spinRateVel, -SPIN_ACCEL, SPIN_ACCEL);
+  desire.multiplyScalar(Math.exp(-dt * 1.5));
+  omega.copy(spinAxis).multiplyScalar(spinRate);
+  globe.rotateOnWorldAxis(spinAxis, spinRate * dt);
+  // the dots trail the swipe itself, heavily smoothed so single wheel notches never jolt them
+  effort.multiplyScalar(Math.exp(-dt * 5));
+  toLocal.copy(globe.quaternion).invert();
+  hit.set(effort.x, effort.y, 0).multiplyScalar(0.04).clampLength(0, 0.3);
+  lagWorld.lerp(hit, 1 - Math.exp(-dt * 2.5));
+  U.uLag.value.copy(lagWorld).applyQuaternion(toLocal);
+
+  // cursor wake eases after the pointer, so it leaves a short trail
+  const onGlobe = hover !== null && surfaceDir(hover.x, hover.y, cursorGoal);
+  if (onGlobe) U.uCursor.value.lerp(cursorGoal, 1 - Math.exp(-dt * 7)).normalize();
+  U.uCursorAmp.value += ((onGlobe ? 1 : 0) - U.uCursorAmp.value) * (1 - Math.exp(-dt * 5));
+
+  const overall = Math.min(1, U.uResid.value + U.uCharge.value);
+  uRingAmp.value = U.uIdle.value + (2.5 - U.uIdle.value) * overall;
+}
+function stillInteraction() {                        // reduced motion: the rigid sphere
+  for (const k of ['uIdle', 'uCharge', 'uResid', 'uLift', 'uCursorAmp', 'uBurstAmp']) U[k].value = 0;
+  U.uLag.value.set(0, 0, 0);
+  uRingAmp.value = 0;
+}
+
+// The shader gets time as a 32-bit float, so keep it small: count from page load,
+// and start the count again when a long-lived tab comes back from the background
+// (the surface is unseen then, so the restart never shows).
+let timeOrigin = performance.now();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && performance.now() - timeOrigin > 6e5) timeOrigin = performance.now();
+});
+
 function renderFrame(advance) {
-  if (advance) globe.rotation.y += 0.0018;          // slow spin
+  uTime.value = (performance.now() - timeOrigin) / 1000;
+  if (reduceMotion) stillInteraction(); else stepInteraction();
   satellites.forEach((sat, n) => {
-    if (advance) phases[n] += sat.speed;
+    if (advance) phases[n] += sat.speed * 60 * frameDt;   // sat.speed is per 60Hz frame
     orbitalToVec3(sat, phases[n], p3);
+    U.uSats.value[n].copy(p3).applyQuaternion(toLocal).normalize();
     projected.copy(p3).project(camera);
-    const sx = ( projected.x + 1) / 2 * size;
-    const sy = (-projected.y + 1) / 2 * size;
+    const sx = ( projected.x + 1) / 2 * viewW;
+    const sy = (-projected.y + 1) / 2 * viewH;
     // fade the label as its satellite swings behind the globe
     const opacity = 0.15 + 0.85 * THREE.MathUtils.smoothstep(p3.z, -sat.r * 0.5, sat.r * 0.35);
     const el = labelEls[n];
@@ -395,14 +909,22 @@ function startLoop() {
 if (rmQuery.addEventListener) {
   rmQuery.addEventListener('change', e => {
     reduceMotion = e.matches;
-    if (!reduceMotion) startLoop();
+    if (reduceMotion) {
+      // drop any interaction in flight so nothing resumes or bursts when motion returns
+      pressed = moved = speeding = charging = false;
+      level = 0; liftPos = liftVel = 0; wheelRate = 0;
+      spinRate = SPIN_BASE; spinRateVel = 0;
+      desire.set(0, 0); effort.set(0, 0); lagWorld.set(0, 0, 0);
+      renderFrame(false);          // draw the rigid sphere now
+    } else {
+      lastTouch = performance.now();
+      startLoop();
+    }
   });
 }
 
 addEventListener('resize', () => {
-  size = globeSize();
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  renderer.setSize(size, size);
+  fitViewport();
   uScale.value = (size * renderer.getPixelRatio()) / 840;
   if (reduceMotion) renderFrame(false);
 });
