@@ -89,6 +89,9 @@
     main { padding-top: 8rem; }
     .about-col { margin-left: 0; }
   }
+
+  /* ---------- Wave mesh: decorative layer behind the copy ---------- */
+  #mesh { position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -122,6 +125,8 @@
     </button>
     </div>
   </header>
+
+  <canvas id="mesh" aria-hidden="true"></canvas>
 
   <main>
     <div class="about-col">
@@ -215,6 +220,556 @@
   applyTheme(current);
   tickClock();
   setInterval(tickClock, 1000);
+})();
+</script>
+
+<script>
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById("mesh");
+  if (!canvas || !canvas.getContext) return;
+  var g = canvas.getContext("2d");
+  var root = document.documentElement;
+
+  // ------------------------------------------------------------ flow field
+  // 3D simplex noise (public-domain algorithm, after Gustavson), about -1..1.
+  // The same family of noise as the globe's flow field, evaluated on the CPU.
+  function makeNoise(seed) {
+    var p = new Uint8Array(512), perm = new Uint8Array(256), i, s = seed >>> 0, j, t;
+    for (i = 0; i < 256; i++) perm[i] = i;
+    for (i = 255; i > 0; i--) { s = (s * 1664525 + 1013904223) >>> 0; j = s % (i + 1); t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+    for (i = 0; i < 512; i++) p[i] = perm[i & 255];
+    var gr = [1,1,0,-1,1,0,1,-1,0,-1,-1,0,1,0,1,-1,0,1,1,0,-1,-1,0,-1,0,1,1,0,-1,1,0,1,-1,0,-1,-1];
+    var G3 = 1 / 6;
+    return function (x, y, z) {
+      var sk = (x + y + z) / 3, i = Math.floor(x + sk), j = Math.floor(y + sk), k = Math.floor(z + sk), un = (i + j + k) * G3;
+      var x0 = x - i + un, y0 = y - j + un, z0 = z - k + un, i1, j1, k1, i2, j2, k2;
+      if (x0 >= y0) {
+        if (y0 >= z0) { i1 = 1; j1 = 0; k1 = 0; i2 = 1; j2 = 1; k2 = 0; }
+        else if (x0 >= z0) { i1 = 1; j1 = 0; k1 = 0; i2 = 1; j2 = 0; k2 = 1; }
+        else { i1 = 0; j1 = 0; k1 = 1; i2 = 1; j2 = 0; k2 = 1; }
+      } else {
+        if (y0 < z0) { i1 = 0; j1 = 0; k1 = 1; i2 = 0; j2 = 1; k2 = 1; }
+        else if (x0 < z0) { i1 = 0; j1 = 1; k1 = 0; i2 = 0; j2 = 1; k2 = 1; }
+        else { i1 = 0; j1 = 1; k1 = 0; i2 = 1; j2 = 1; k2 = 0; }
+      }
+      var x1 = x0 - i1 + G3, y1 = y0 - j1 + G3, z1 = z0 - k1 + G3;
+      var x2 = x0 - i2 + 2 * G3, y2 = y0 - j2 + 2 * G3, z2 = z0 - k2 + 2 * G3;
+      var x3 = x0 - 0.5, y3 = y0 - 0.5, z3 = z0 - 0.5;
+      var ii = i & 255, jj = j & 255, kk = k & 255, n = 0, w, q;
+      w = 0.5 - x0 * x0 - y0 * y0 - z0 * z0;
+      if (w > 0) { q = (p[ii + p[jj + p[kk]]] % 12) * 3; w *= w; n += w * w * (gr[q] * x0 + gr[q + 1] * y0 + gr[q + 2] * z0); }
+      w = 0.5 - x1 * x1 - y1 * y1 - z1 * z1;
+      if (w > 0) { q = (p[ii + i1 + p[jj + j1 + p[kk + k1]]] % 12) * 3; w *= w; n += w * w * (gr[q] * x1 + gr[q + 1] * y1 + gr[q + 2] * z1); }
+      w = 0.5 - x2 * x2 - y2 * y2 - z2 * z2;
+      if (w > 0) { q = (p[ii + i2 + p[jj + j2 + p[kk + k2]]] % 12) * 3; w *= w; n += w * w * (gr[q] * x2 + gr[q + 1] * y2 + gr[q + 2] * z2); }
+      w = 0.5 - x3 * x3 - y3 * y3 - z3 * z3;
+      if (w > 0) { q = (p[ii + 1 + p[jj + 1 + p[kk + 1]]] % 12) * 3; w *= w; n += w * w * (gr[q] * x3 + gr[q + 1] * y3 + gr[q + 2] * z3); }
+      return 76 * n;
+    };
+  }
+  var noise = makeNoise(11);
+  function sm(a, b, x) { x = (x - a) / (b - a); x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); }
+  function ease(x) { return x * x * (3 - 2 * x); }
+  var hyp = Math.hypot;
+
+  // ------------------------------------------------------------------ sheet
+  // A square sheet, u and v in -1..1, N x N cells. Heights are sampled twice per
+  // cell (M samples a side) so the lines stay smooth; dots sit on the N x N vertices.
+  var N = 32, M = 64, n1 = M + 1, CNT = n1 * n1;
+  function buf() { return new Float32Array(CNT); }
+  var X = buf(), Y = buf(), Z = buf(), P = buf(), Hh = buf(), B = buf(), G = buf(), K = buf(), A = buf(), Q = buf(), F = buf();
+  // three private random numbers per dot (size grain, bob phase, how far a press throws it)
+  var hash = new Float32Array((N + 1) * (N + 1) * 3);
+  (function () {
+    var seed = 20261;
+    for (var i = 0; i < hash.length; i++) { seed = (seed * 1664525 + 1013904223) >>> 0; hash[i] = seed / 4294967296; }
+  })();
+  // strokes and dots are batched into opacity buckets, one path each, to keep the frame cheap
+  var NB = 12;
+  function buckets() { var a = []; for (var k = 0; k < NB; k++) a.push([]); return a; }
+  var minor = buckets(), major = buckets(), dots = buckets();
+  function heightAt(u, v) {                          // surface height anywhere on the sheet, from this frame's samples
+    var ga = (u + 1) * M / 2, gb = (v + 1) * M / 2;
+    var a0 = Math.min(M - 1, Math.max(0, Math.floor(ga))), b0 = Math.min(M - 1, Math.max(0, Math.floor(gb)));
+    var fa = ga - a0, fb = gb - b0, i0 = b0 * n1 + a0;
+    return (Hh[i0] * (1 - fa) + Hh[i0 + 1] * fa) * (1 - fb) + (Hh[i0 + n1] * (1 - fa) + Hh[i0 + n1 + 1] * fa) * fb;
+  }
+
+  // ------------------------------------------------------------------- view
+  // Where the sheet sits on screen. draw() fills this in each frame; project() reads it.
+  var view = { wide: false, colL: 0, cx: 0, cy: 0, S: 1, cY: 1, sY: 0 };
+  var COS_E = Math.cos(0.37), SIN_E = Math.sin(0.37), DIST = 9;   // seen from about 21 degrees above, mild perspective
+  var PR = [0, 0, 1];
+  function project(u, v, h) {                        // a point over the sheet -> [x, y, scale] on screen (the array is reused)
+    var xr = u * view.cY - v * view.sY, zr = u * view.sY + v * view.cY;
+    var yu = h * COS_E + zr * SIN_E, zd = zr * COS_E - h * SIN_E, ps = DIST / (DIST + zd);
+    PR[0] = view.cx + view.S * xr * ps; PR[1] = view.cy - view.S * yu * ps; PR[2] = ps;
+    return PR;
+  }
+
+  // ------------------------------------------------------------- satellites
+  var sky = (function () {
+    // The globe's constellation, re-homed. On the home page satellites orbit the globe; here they
+    // come out of the mesh. A point of the surface swells, a satellite lifts out of it, floats above
+    // that spot for a while (drifting a little along its heading), then sinks back into the mesh,
+    // and a different one comes up somewhere else. Names, readouts and how many there are come
+    // from the same generator as the globe's, so every load and every arrival is different.
+    var DEG = Math.PI / 180;
+    function rand(a, b) { return a + Math.random() * (b - a); }
+    function randInt(a, b) { return Math.floor(rand(a, b + 1)); }
+    function pick(list) { return list[Math.floor(Math.random() * list.length)]; }
+    function pad(n, w) { n = String(n); while (n.length < w) n = "0" + n; return n; }
+
+    // ---- the generator, as index.html: orbit classes, names, and readouts that agree with each other
+    // orbit classes: inclination range (deg), altitude range (km), drawn radius range
+    var ORBITS = {
+      leo:   { inc: [5, 85],    alt: [320, 1200],    r: [1.86, 2.08] },
+      polar: { inc: [96.5, 99], alt: [500, 900],     r: [1.86, 2.04] },
+      meo:   { inc: [35, 70],   alt: [19000, 23500], r: [2.16, 2.26] },
+      geo:   { inc: [0, 2.5],   alt: [35786, 35786], r: [2.3, 2.4] }
+    };
+    function anyOrbit() { return pick(["leo", "leo", "leo", "meo", "geo"]); }
+    function smallId() { return String(randInt(1, 99)); }
+    // the only names in use (all 3-6 characters)
+    var PLAIN_NAMES = ["RADIAL", "VECTOR", "DELTA", "GRID", "AXIS", "ARC", "RHO", "PHI", "THETA", "ORBIT", "NODE",
+      "DRIFT", "PHASE", "ECHO", "TRACK", "SCAN", "LINK", "PULSE", "BEAM"];
+    var SAT_KINDS = [{ p: "SAT", orbit: anyOrbit, id: function () { return pad(randInt(1, 999), 3); } }]
+      .concat(PLAIN_NAMES.map(function (p) { return { p: p, orbit: anyOrbit, id: smallId }; }))
+      .concat([
+        { p: "POLAR", orbit: function () { return "polar"; }, id: smallId, tag: "SSO" },
+        { p: "POLE", orbit: function () { return "polar"; }, id: smallId },
+        { p: "LAT", orbit: function () { return "leo"; }, fromInc: function (inc) { return Math.round(inc) + pick(["N", "S"]); }, tag: "LAT" },
+        { p: "LONG", orbit: function () { return "leo"; }, lon: true }
+      ]);
+    // 2-6 at a time, leaning strongly towards the low end of the range
+    function slotCount() { var lo = 2, hi = 6; return lo + Math.floor((hi - lo + 1) * Math.pow(Math.random(), 3)); }
+    // one new satellite. `others` are the ones already out: full names never repeat among them, at most
+    // one is equatorial, and no two share a heading (within 20 degrees)
+    function makeSatellite(others) {
+      for (var tries = 0; ; tries++) {
+        var kind = pick(SAT_KINDS), orbit = kind.orbit();
+        if (orbit === "geo" && others.some(function (x) { return x.orbit === "geo"; })) orbit = "leo";
+        var o = ORBITS[orbit], inc = rand(o.inc[0], o.inc[1]), alt = Math.round(rand(o.alt[0], o.alt[1]));
+        // half the ordinary orbits run backwards (an inclination past 90 degrees)
+        var drawn = (orbit === "leo" || orbit === "meo") && Math.random() < 0.5 ? 180 - inc : inc;
+        var name, line2 = (kind.tag || "INC") + " " + drawn.toFixed(1) + "°";
+        if (kind.lon) {
+          var lon = randInt(1, 179), hemi = pick(["E", "W"]);
+          name = "LONG-" + pad(lon, 3) + hemi;
+          line2 = "LON " + lon + ".0°" + hemi;
+        } else if (kind.fromInc) {
+          name = kind.p + "-" + kind.fromInc(inc);
+          if (kind.tag === "LAT") line2 = "LAT " + inc.toFixed(1) + "°" + name.slice(-1);
+        } else name = kind.p + "-" + kind.id();
+        if (others.some(function (x) { return x.name === name; })) continue;
+        if (tries < 60 && others.some(function (x) { var d = Math.abs(x.drawn - drawn) % 180; return Math.min(d, 180 - d) < 20; })) continue;
+        // speed and period follow from the altitude (circular orbit around Earth)
+        var rKm = 6371 + alt, v = Math.sqrt(398600 / rKm), period = 2 * Math.PI * Math.sqrt(rKm * rKm * rKm / 398600) / 60;
+        var line3 = pick([v.toFixed(2) + " KM/S", "ALT " + alt + "KM", "T " + period.toFixed(1) + "MIN"]);
+        return { name: name, tag: [name, line2, line3], orbit: orbit, drawn: drawn, r: rand(o.r[0], o.r[1]) };
+      }
+    }
+
+    // ---- life on the mesh
+    // Each slot holds one satellite at a time. mode: "rest" (nothing out), "emerge", "float", "merge".
+    // k is how far out of the mesh it is: 0 in the surface, 1 fully out.
+    var RISE = 1.6;                                    // seconds to lift out of the mesh, or sink back into it
+    var slots = [];
+
+    // find a free spot on the mesh for a new satellite and start it rising; false if nowhere is free just now
+    function spawn(o, t, view) {
+      var out = slots.filter(function (x) { return x !== o && x.mode !== "rest"; });
+      var sat = makeSatellite(out.map(function (x) { return x.sat; }));
+      // what the readouts say is what is drawn: a higher orbit class floats higher and drifts more slowly,
+      // and the inclination is its heading (0 runs level across the page, 90 straight away from the viewer)
+      var alt = (sat.r - 1.5) * 0.42, rate = 0.006 * Math.pow(1.9 / sat.r, 2.2), th = sat.drawn * DEG;
+      var du = (Math.cos(th) + Math.sin(th)) * 0.7071, dv = (Math.sin(th) - Math.cos(th)) * 0.7071;
+      var dwell = rand(11, 24), n, u, v, ue, ve, taken = [];
+      out.forEach(function (x) {                       // where each of the others floats now and where it will come down
+        var far = x.rate * x.dwell, p = project(x.u0, x.v0, x.alt);
+        taken.push([p[0], p[1]]);
+        p = project(x.u0 + x.du * far, x.v0 + x.dv * far, x.alt);
+        taken.push([p[0], p[1]]);
+      });
+      function clear(pu, pv) {                         // on the page, its tag clear of the copy and of the other tags
+        var p = project(pu, pv, alt), x = p[0], y = p[1], m;
+        if (x < 40 || x > view.colL - 150) return false;
+        for (m = 0; m < taken.length; m++) if (Math.abs(taken[m][0] - x) < 130 && Math.abs(taken[m][1] - y) < 90) return false;
+        return true;
+      }
+      for (n = 0; n < 80; n++) {
+        u = randInt(2, 30) / 16 - 1; v = randInt(2, 30) / 16 - 1;                 // it leaves from a vertex of the grid
+        ue = u + du * rate * dwell; ve = v + dv * rate * dwell;                   // and must still be over the sheet when it comes down
+        if (Math.abs(ue) > 0.94 || Math.abs(ve) > 0.94 || !clear(u, v) || !clear(ue, ve)) continue;
+        o.sat = sat; o.alt = alt; o.rate = rate; o.du = du; o.dv = dv; o.dwell = dwell; o.age = 0;
+        o.u0 = o.u = u; o.v0 = o.v = v; o.ph1 = rand(0, 6.2832); o.ph2 = rand(0, 6.2832);
+        o.mode = "emerge"; o.k = 0; o.lift = 0; o.bump = 0;
+        o.pulseT = t; o.pulseU = u; o.pulseV = v;
+        return true;
+      }
+      return false;
+    }
+
+    function step(t, dt, view) {
+      var n, o;
+      if (!view.wide) return;                          // phones: the sheet is a faint backdrop, with no satellites
+      if (!slots.length) {                             // first frame: the whole constellation is already up, as on the globe
+        var count = slotCount();
+        for (n = 0; n < count; n++) {
+          o = { mode: "rest", k: 0, wait: rand(0.4, 3), u: 0, v: 0, alt: 0, lift: 0, bump: 0, pulseT: -1e3, pulseU: 0, pulseV: 0 };
+          slots.push(o);
+          if (spawn(o, t, view)) { o.mode = "float"; o.k = 1; o.age = o.dwell * rand(0.05, 0.7); o.pulseT = -1e3; }
+        }
+      }
+      for (n = 0; n < slots.length; n++) {
+        o = slots[n];
+        if (o.mode === "rest") {                       // a different satellite comes up somewhere else
+          o.wait -= dt;
+          if (o.wait <= 0 && dt > 0 && !spawn(o, t, view)) o.wait = 0.6;
+          if (o.mode === "rest") continue;
+        }
+        if (o.mode === "emerge") { o.k = Math.min(1, o.k + dt / RISE); if (o.k >= 1) o.mode = "float"; }
+        else if (o.mode === "float") {
+          o.age += dt;
+          if (o.age >= o.dwell) {
+            // It only goes while another stays up, so there is always a tag on screen: either one with a while
+            // left to float or, when the others are overdue too, the most overdue goes first and the rest wait.
+            var stays = slots.some(function (x) { return x !== o && x.mode === "float" && x.dwell - x.age > 3; });
+            var first = !stays && slots.some(function (x) { return x !== o && x.mode === "float"; }) &&
+              !slots.some(function (x) { return x !== o && x.mode === "float" && x.age - x.dwell > o.age - o.dwell; });
+            if (stays || first) {
+              o.mode = "merge";
+              o.lu = Math.round((o.u + 1) * 16) / 16 - 1; o.lv = Math.round((o.v + 1) * 16) / 16 - 1;   // the vertex it comes down on
+            }
+          }
+        } else {
+          o.k = Math.max(0, o.k - dt / RISE);
+          if (o.k <= 0) {                              // back in the mesh
+            o.mode = "rest"; o.wait = rand(1.5, 4.5); o.bump = 0;
+            o.pulseT = t; o.pulseU = o.lu; o.pulseV = o.lv;
+            continue;
+          }
+        }
+        // where it floats: its vertex, the drift along its heading, and a slow wobble
+        var e = ease(o.k), a = Math.min(o.age, o.dwell);
+        var fu = o.u0 + o.du * o.rate * a + 0.02 * Math.sin(t * 0.31 + o.ph1) * e;
+        var fv = o.v0 + o.dv * o.rate * a + 0.02 * Math.sin(t * 0.23 + o.ph2) * e;
+        if (o.mode === "merge") { fu = o.lu + (fu - o.lu) * e; fv = o.lv + (fv - o.lv) * e; }
+        o.u = fu; o.v = fv;
+        o.lift = e * (1 + 0.05 * Math.sin(t * 0.6 + o.ph1));
+        o.bump = o.mode === "float" ? 0 : 0.055 * Math.sin(Math.PI * o.k);          // the surface swells under one leaving or arriving
+      }
+    }
+
+    // what the satellites do to the surface at (u, v): returns the push, and leaves the glow in api.glow
+    function disturb(u, v, t) {
+      var push = 0, glow = 0, n, o, d, f, w, pa, dr, pr;
+      for (n = 0; n < slots.length; n++) {
+        o = slots[n];
+        if (o.k > 0.02) {
+          d = 1.5 * Math.hypot(u - o.u, v - o.v);
+          if (d < 0.7) {
+            f = Math.exp(-d * d / 0.045) * o.k; w = Math.sin(d * 24 - t * 6);
+            push += 0.014 * f * w; glow += 0.4 * f * Math.max(w, 0);               // the ripple beneath it, as under a globe satellite
+            if (o.bump > 0.001) push += o.bump * Math.exp(-d * d / 0.03);
+          }
+        }
+        pa = (t - o.pulseT) * 1.6;                     // one small ring where it left or rejoined the mesh
+        if (pa >= 0 && pa < 1.1) {
+          dr = (1.5 * Math.hypot(u - o.pulseU, v - o.pulseV) - pa) / 0.16;
+          pr = Math.exp(-dr * dr) * (1 - sm(0.5, 1.1, pa));
+          push += 0.03 * pr; glow += 0.9 * pr;
+        }
+      }
+      api.glow = glow;
+      return push;
+    }
+
+    // c: { g, light, lk, col, unit, ghost, fx0, fx1, colL, height(u, v) }
+    function paint(c) {
+      var g = c.g, n, o, q, p, shown = [];
+      g.font = '11px "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace';
+      g.textBaseline = "alphabetic"; g.textAlign = "left"; g.lineWidth = 1;
+      for (n = 0; n < slots.length; n++) {
+        o = slots[n]; if (o.mode === "rest" || o.k < 0.01) continue;
+        var e = ease(o.k), hs = c.height(o.u, o.v);
+        p = project(o.u, o.v, hs); var gx = p[0], gy = p[1], gp = p[2] * c.unit;
+        p = project(o.u, o.v, hs + o.alt * o.lift); var hx = p[0], hy = p[1];
+        var sf = 1 - (1 - c.ghost) * sm(c.fx0, c.fx1, gx);                         // strength on the page, as the mesh beneath it
+        var lf = (1 - sm(c.colL - 150, c.colL - 105, hx)) * sm(0.35, 0.9, o.k);    // the tag gives way before it reaches the copy
+        var R = 5 * gp * (0.5 + 0.5 * e);
+        // footprint and stem
+        g.fillStyle = c.col(0.1 * sf * e * c.lk); g.beginPath(); g.arc(gx, gy, 6.5 * gp, 0, 6.2832); g.fill();
+        g.fillStyle = c.col(0.8 * sf * e); g.beginPath(); g.arc(gx, gy, 1.6 * gp, 0, 6.2832); g.fill();
+        if (gy - hy > R + 6) {
+          g.strokeStyle = c.col(0.42 * sf * e * c.lk);
+          g.beginPath(); g.moveTo(gx, gy - 3 * gp); g.lineTo(hx, hy + R + 2); g.stroke();
+        }
+        // reticle, as the globe's: ring, ticks (the stem stands in for the lower one), centre dot
+        g.strokeStyle = c.col((c.light ? 0.5 : 0.42) * sf * sm(0.05, 0.5, o.k));
+        g.beginPath(); g.arc(hx, hy, R, 0, 6.2832);
+        g.moveTo(hx + R + 2, hy); g.lineTo(hx + R + 6, hy); g.moveTo(hx - R - 2, hy); g.lineTo(hx - R - 6, hy);
+        g.moveTo(hx, hy - R - 2); g.lineTo(hx, hy - R - 6); g.stroke();
+        g.fillStyle = c.col(0.95 * sf * sm(0, 0.3, o.k));                          // the centre dot starts as a dot of the mesh
+        g.beginPath(); g.arc(hx, hy, (1.3 + (1 - e)) * gp, 0, 6.2832); g.fill();
+        // tag: the globe's three lines, name brighter than the readouts
+        var tx = hx + R + 14, ty = hy + 1;
+        for (q = 0; q < shown.length; q++) {                                       // the swell can carry two tags together: the later one gives way
+          lf *= 1 - Math.min(1, Math.max(0, (104 - Math.abs(shown[q][0] - tx)) / 24)) * Math.min(1, Math.max(0, (56 - Math.abs(shown[q][1] - ty)) / 16)) * Math.min(1, shown[q][2] * 1.4);
+        }
+        o.tagAlpha = lf;
+        if (lf < 0.02) continue;
+        shown.push([tx, ty, lf]);
+        if ("letterSpacing" in g) g.letterSpacing = "0.88px";                      // 0.08em at 11px
+        g.globalCompositeOperation = "source-over";                                // a soft patch of the page colour keeps it readable over the lines
+        g.fillStyle = "rgba(" + (c.light ? "245,244,240" : "10,10,10") + "," + (0.24 * lf).toFixed(3) + ")";
+        for (q = 0; q < 3; q++) g.fillRect(tx - 5 - 3 * q, ty - 13 - 3 * q, 100 + 6 * q, 52 + 6 * q);
+        g.globalCompositeOperation = c.light ? "source-over" : "lighter";
+        g.fillStyle = c.col((c.light ? 0.65 : 0.5) * lf); g.fillText(o.sat.tag[0], tx, ty);
+        g.fillStyle = c.col((c.light ? 0.4 : 0.3) * lf);
+        g.fillText(o.sat.tag[1], tx, ty + 17); g.fillText(o.sat.tag[2], tx, ty + 34);
+        if ("letterSpacing" in g) g.letterSpacing = "0px";
+      }
+    }
+
+    var api = { slots: slots, step: step, disturb: disturb, paint: paint, glow: 0, makeSatellite: makeSatellite, slotCount: slotCount };
+    return api;
+  })();
+
+  // ------------------------------------------------------------ interaction
+  // Press and hold: a swell spreads from the touched point and builds to full strength;
+  // release lets it ring down, and a long hold sends one ring across the sheet. The
+  // pointer leaves a small wake. Timings and shapes are the globe's (see index.html).
+  var HOLD_RISE = 2.2, HOLD_FALL = 1.4;              // seconds for a full rise / fall
+  var BURST_AT = 0.6;                                // charge needed for a release to fire a ring
+  var level = 0, charge = 0, resid = 0, charging = false, pressStart = -1e3;
+  var liftPos = 0, liftVel = 0;                      // spring behind the lift
+  var pu = 0, pv = 0, bu = 0, bv = 0, burstAmp = 0, burstStart = -1e3;
+  var cu = 0, cv = 0, cursorAmp = 0;
+  var pressed = false, pressXY = null, hover = null, activePointer = -1;
+  var ready = false, time = 0;
+
+  function local(e) {
+    var r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  // nearest point of the sheet to a spot on screen, from the last frame drawn;
+  // off the sheet this resolves to the nearest point on its edge
+  function pick(x, y) {
+    var best = 1e12, bi = 0, i, dx, dy, d;
+    for (i = 0; i < CNT; i++) { dx = X[i] - x; dy = Y[i] - y; d = dx * dx + dy * dy; if (d < best) { best = d; bi = i; } }
+    var a = bi % n1, b = (bi - a) / n1;
+    return { u: -1 + 2 * a / M, v: -1 + 2 * b / M, d: Math.sqrt(best) };
+  }
+
+  addEventListener("pointerdown", function (e) {
+    if (reduce || pressed || e.button !== 0) return;
+    // links, buttons and the copy keep their own behaviour (selection, scrolling)
+    if (e.target && e.target.closest && e.target.closest("a, button, .about-scroll")) return;
+    activePointer = e.pointerId;
+    pressed = true;
+    pressXY = local(e);
+  });
+  addEventListener("pointermove", function (e) {
+    hover = e.pointerType === "touch" ? null : local(e);
+  });
+  function release(e) {
+    if (!pressed || (e && e.pointerId !== undefined && e.pointerId !== activePointer)) return;
+    pressed = false;
+  }
+  addEventListener("pointerup", release);
+  addEventListener("pointercancel", release);
+  addEventListener("blur", release);
+  document.addEventListener("pointerleave", function () { hover = null; });
+
+  function step(t, dt) {
+    if (pressed && !charging) {                      // begin a charge
+      var at = pressXY && ready ? pick(pressXY.x, pressXY.y) : { u: 0, v: 0 };
+      pu = at.u; pv = at.v;
+      resid = Math.min(1, resid + charge);           // carry over what was left
+      level = 0; pressStart = t; charging = true;
+    } else if (!pressed && charging) {               // end it; a long charge fires the ring
+      if (level >= BURST_AT) { bu = pu; bv = pv; burstAmp = ease(level); burstStart = t; }
+      charging = false;
+    }
+    level = Math.min(1, Math.max(0, level + (charging ? dt / HOLD_RISE : -dt / HOLD_FALL)));
+    charge = ease(level);
+    resid = Math.max(0, resid - dt / HOLD_FALL);
+    // lift follows the charge on an underdamped spring, so letting go overshoots and rings
+    var goal = charging ? charge : 0, i;
+    for (i = 0; i < 4; i++) {                        // substeps keep the spring stable
+      liftVel += (110 * (goal - liftPos) - 5.2 * liftVel) * (dt / 4);
+      liftPos += liftVel * (dt / 4);
+    }
+    if (t - burstStart > 2.2) burstAmp = 0;
+    // cursor wake eases after the pointer, so it leaves a short trail
+    var on = false;
+    if (hover && ready) {
+      var h = pick(hover.x, hover.y);
+      if (h.d < 48) { on = true; var k = 1 - Math.exp(-dt * 7); cu += (h.u - cu) * k; cv += (h.v - cv) * k; }
+    }
+    cursorAmp += ((on ? 1 : 0) - cursorAmp) * (1 - Math.exp(-dt * 5));
+  }
+  function stillInteraction() {                      // reduced motion: no press, no wake
+    pressed = charging = false; hover = null;
+    level = charge = resid = liftPos = liftVel = burstAmp = cursorAmp = 0;
+  }
+
+  // ------------------------------------------------------------------ frame
+  function draw(t, dt) {
+    var W = canvas.clientWidth, H = canvas.clientHeight;
+    if (!W || !H) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var cw = Math.round(W * dpr), ch = Math.round(H * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    if (reduce) stillInteraction(); else step(t, dt);
+
+    var light = root.getAttribute("data-theme") === "light";
+    var wide = W > 900;                               // same breakpoint as the page's layout
+    var idle = 0.88 + 0.12 * Math.sin(t * 0.5);       // slow breath; the resting wave never fades out
+    // placement: the sheet sits in the open left of the page and thins out under the copy
+    var S = wide ? Math.min(0.215 * W, 0.45 * H) : Math.min(0.46 * W, 0.36 * H);
+    var cx = wide ? 0.268 * W : 0.5 * W, cy = wide ? 0.56 * H : 0.74 * H;
+    var fx0 = 0.31 * W, fx1 = 0.40 * W, ghost = wide ? 0.1 : 0.16;
+    // view: turned 45 degrees (a diamond), seen from about 21 degrees above, mild perspective, a slow sway
+    var yaw = 0.785 + 0.045 * Math.sin(t * 0.09), cY = Math.cos(yaw), sY = Math.sin(yaw);
+    var cE = COS_E, sE = SIN_E, D = DIST;
+    var front = (t - pressStart) * 1.8, cb = (t - burstStart) * 2.2, bFade = burstAmp * (1 - sm(2.3, 3.3, cb));
+    var a, b, i = 0, j, k, q, arr;
+    view.wide = wide; view.colL = 0.36 * W + 28;      // the left edge of the copy
+    view.cx = cx; view.cy = cy; view.S = S; view.cY = cY; view.sY = sY;
+    sky.step(t, reduce ? 0 : dt, view);
+
+    // ---- surface: height, then projection, for every sample
+    for (b = 0; b <= M; b++) {
+      var v = -1 + 2 * b / M;
+      for (a = 0; a <= M; a++, i++) {
+        var u = -1 + 2 * a / M;
+        // press: the swell spreads outward from the touched point as a front.
+        // Distances are scaled by 1.5 so the sheet's width reads like the globe's visible half.
+        var dpz = 1.5 * hyp(u - pu, v - pv);
+        var reach = 1 - sm(front - 0.6, front, dpz), chg = charge * reach;
+        var over = Math.min(1, resid + chg), ampL = idle + (2.5 - idle) * over;
+        // resting flow: a broad swell, and a finer ripple warped by it and sliding the other way
+        var sw = noise(u + 3.1, t * 0.07, v + t * 0.045);
+        var rp = noise(u * 3.1 + 31.4 - t * 0.13 + sw * 0.22, 7.7 + sw * 0.22, v * 3.1 + t * 0.082);
+        var env = 1 - 0.7 * sm(0.62, 1, hyp(u, v) / 1.4142);                 // corners settle flat
+        var hgt = env * (0.19 * sw * idle * (1 + 0.35 * over) + 0.014 * rp * ampL);
+        // concentric ripples ride the press front; a bulge lifts under the touch on a spring
+        var rip = Math.sin(dpz * 10 - t * 5) * chg * (1 - 0.19 * dpz);
+        var push = 0.05 * rip + 0.085 * liftPos * reach * (0.3 + 0.7 * Math.exp(-dpz * dpz / 0.9));
+        var glow = 0.8 * Math.max(rip, 0);
+        if (cursorAmp > 0.003) {                                              // cursor wake
+          var dc = 1.5 * hyp(u - cu, v - cv), wk = cursorAmp * Math.exp(-dc * dc / 0.05);
+          push += 0.04 * wk * (0.75 + 0.25 * Math.sin(dc * 26 - t * 4)); glow += 0.8 * wk;
+        }
+        if (bFade > 0.003) {                                                  // the ring released from a long hold
+          var db = (1.5 * hyp(u - bu, v - bv) - cb) / 0.2, ring = Math.exp(-db * db) * bFade;
+          push += 0.11 * ring; glow += 1.5 * ring;
+        }
+        if (wide) { push += sky.disturb(u, v, t); glow += sky.glow; }         // satellites: ripple beneath, swell and ring as one leaves or arrives
+        hgt += push;
+        var xr = u * cY - v * sY, zr = u * sY + v * cY;
+        var yu = hgt * cE + zr * sE, zd = zr * cE - hgt * sE, ps = D / (D + zd);
+        var sx = cx + S * xr * ps;
+        X[i] = sx; Y[i] = cy - S * yu * ps; P[i] = ps;
+        Z[i] = sm(0, 1, (zd + 1.42) / 2.84);                                  // 0 nearest, 1 farthest
+        Hh[i] = hgt; B[i] = rp; G[i] = Math.min(glow, 2.5); A[i] = ampL; K[i] = Math.min(ampL, 1.5); Q[i] = chg;
+        F[i] = wide ? 1 - (1 - ghost) * sm(fx0, fx1, sx) : ghost;             // strength on the page
+      }
+    }
+    ready = true;
+
+    // ---- paint
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    g.globalCompositeOperation = light ? "source-over" : "lighter";          // additive on dark, as the globe
+    var rgb = light ? "10,10,10" : "255,255,255", lk = light ? 1.45 : 1;
+    function col(al) { return "rgba(" + rgb + "," + (al > 1 ? 1 : al < 0 ? 0 : al).toFixed(3) + ")"; }
+    for (k = 0; k < NB; k++) { minor[k].length = 0; major[k].length = 0; dots[k].length = 0; }
+
+    // graticule: hairlines, with every fourth line a little heavier; far lines fade
+    function seg(i0, i1, set) {
+      var m = (1 - 0.6 * 0.5 * (Z[i0] + Z[i1])) * 0.5 * (F[i0] + F[i1]) * (1 + 0.3 * (G[i0] + G[i1]));
+      if (m < 0.03) return;
+      var x0 = X[i0], x1 = X[i1];
+      if ((x0 < -4 && x1 < -4) || (x0 > W + 4 && x1 > W + 4)) return;
+      set[Math.min(NB - 1, Math.floor(m * NB / 2.2))].push(x0, Y[i0], x1, Y[i1]);
+    }
+    for (j = 0; j <= N; j++) {
+      var set = j % 4 === 0 ? major : minor, r0 = 2 * j * n1;
+      for (a = 0; a < M; a++) { seg(r0 + a, r0 + a + 1, set); seg(a * n1 + 2 * j, (a + 1) * n1 + 2 * j, set); }
+    }
+    function stroke(sets, base, width) {
+      g.lineWidth = width;
+      for (var kb = 0; kb < NB; kb++) {
+        var list = sets[kb]; if (!list.length) continue;
+        g.beginPath();
+        for (var qi = 0; qi < list.length; qi += 4) { g.moveTo(list[qi], list[qi + 1]); g.lineTo(list[qi + 2], list[qi + 3]); }
+        g.strokeStyle = col(base * lk * (kb + 0.5) * 2.2 / NB); g.stroke();
+      }
+    }
+    g.lineCap = "round";
+    stroke(minor, 0.075, 1);
+    stroke(major, 0.4, 1.3);
+
+    // dots on the vertices: depth fade, grain, a private bob, and under a press the lighter ones are thrown clear
+    var unit = S / 330;
+    for (j = 0; j <= N; j++) for (a = 0; a <= N; a++) {
+      i = 2 * j * n1 + 2 * a;
+      var f = F[i]; if (f < 0.01) continue;
+      var hi = (j * (N + 1) + a) * 3, h1 = hash[hi], h2 = hash[hi + 1], h3 = hash[hi + 2];
+      var bob = 0.6 * Math.sin(t * (0.46 + 0.5 * h1) + 6.2832 * h2) + 0.4 * Math.sin(t * (0.29 + 0.38 * h3) + 6.2832 * h1);
+      var kk = K[i], gl = G[i], crest = sm(0.05, 0.6, B[i]) - 0.4 * sm(0.05, 0.6, -B[i]);
+      var dh = A[i] * 0.012 * bob + Q[i] * 0.24 * h2 * h2 * h2 * (0.6 + 0.4 * bob);
+      var z = Z[i];
+      var o = (0.88 - 0.7 * z) * Math.min(1.3, Math.max(0, 1 + kk * 0.24 * crest)) * (1 + 0.35 * gl) * f * (light ? 1.1 : 1);
+      var grain = 0.72 + 0.46 * h1 + 0.6 * sm(0.93, 1, h1) - 1;              // mostly fine dots, a few clearly larger
+      var rad = (1.2 - 0.7 * z) * unit * P[i] * Math.max(1 + kk * (grain + 0.26 * crest), 0.35) * (1 + 0.3 * gl);
+      dots[Math.min(NB - 1, Math.floor(o * NB / 1.2))].push(X[i], Y[i] - S * P[i] * cE * dh, rad);
+    }
+    for (k = 0; k < NB; k++) {
+      arr = dots[k]; if (!arr.length) continue;
+      g.beginPath();
+      for (q = 0; q < arr.length; q += 3) { g.moveTo(arr[q] + arr[q + 2], arr[q + 1]); g.arc(arr[q], arr[q + 1], arr[q + 2], 0, 6.2832); }
+      g.fillStyle = col((k + 0.5) * 1.2 / NB); g.fill();
+    }
+
+    // satellites: reticle and tag above the surface, on a stem down to the footprint
+    if (wide) sky.paint({ g: g, light: light, lk: lk, col: col, unit: unit, ghost: ghost, fx0: fx0, fx1: fx1, colL: view.colL, height: heightAt });
+    g.globalCompositeOperation = "source-over";
+  }
+
+  // ------------------------------------------------------------------- loop
+  var rmQuery = matchMedia("(prefers-reduced-motion: reduce)");
+  var reduce = rmQuery.matches, raf = 0, lastNow = 0;
+  var STILL_T = 6;                                    // the one frame shown under reduced motion
+
+  function tick(now) {
+    raf = requestAnimationFrame(tick);
+    var dt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000));
+    lastNow = now;
+    time += dt;                                       // sim time only advances while frames are drawn
+    draw(time, dt);
+  }
+  function start() {
+    cancelAnimationFrame(raf); raf = 0;
+    if (reduce) { draw(STILL_T, 0); return; }
+    if (document.hidden) return;
+    lastNow = performance.now();
+    raf = requestAnimationFrame(tick);
+  }
+  if (rmQuery.addEventListener) rmQuery.addEventListener("change", function (e) { reduce = e.matches; start(); });
+  document.addEventListener("visibilitychange", start);
+  addEventListener("resize", function () { if (reduce) draw(STILL_T, 0); });
+  // under reduced motion nothing repaints on its own, so follow the theme switch by hand
+  new MutationObserver(function () { if (reduce) draw(STILL_T, 0); }).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  // the tags are drawn in IBM Plex Mono; repaint the still frame once the font is in
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { if (reduce) draw(STILL_T, 0); });
+
+  start();
 })();
 </script>
 </body>
